@@ -1,6 +1,6 @@
-# Lot Map for Claude Code
+# Lot Map for Claude Code & Google Antigravity
 
-`lot-map` is a mod for Claude Code: a live map of the work, in a pane beside the chat. Every tool call, model step, hook and skill sends a pulse from the centre to its station, so you see memory, files, shell, web and agents at work instead of reading a list of commands.
+`lot-map` is a mod for Claude Code and Google Antigravity: a live map of the work, in a pane beside the chat. Every tool call, model step, hook and skill sends a pulse from the centre to its station, so you see memory, files, shell, web and agents at work instead of reading a list of commands.
 
 It runs on your machine and sends nothing anywhere. Local does not mean blind: like any mod that follows tool calls it is handed each call whole, and it takes names from that and nothing else. [What it reads and keeps](PRIVACY.md), and [the checks that hold it to that](PRINCIPLES.md).
 
@@ -35,6 +35,16 @@ The pane opens by itself when a session starts; with `openAtStart` off it waits 
 
 On a Team or Enterprise login the transcript may get notices like `lot-map: its classic.PreToolUse hook was skipped`. Turn `guardedHooks` off and they stop; [Options](#what-it-shows) says what the map loses for it.
 
+### Antigravity
+
+Clone the `antigravity` branch into `~/.gemini/config/plugins/lot-map` (or `.agents/plugins/lot-map` in a workspace):
+
+```bash
+git clone -b antigravity https://github.com/markdotdigital/lot-map ~/.gemini/config/plugins/lot-map
+```
+
+Enable **Work map** in Customizations → Plugins if needed, then open **Work map** in the Auxiliary Pane beside the chat (or ask the agent to open `sidecar://lot-map/lot-map/`). Requires Node 22.18 or newer.
+
 ## Updating
 
 From a shell:
@@ -54,12 +64,12 @@ What each version changed is in [CHANGELOG.md](CHANGELOG.md).
 | --- | --- |
 | You | your messages, questions and files sent to you, the task list, the plan, and what you are asked to approve |
 | Model | each model request, context compaction |
-| Memory | Claude Code's memory folder, plus whatever you name in the options |
-| Files | Read, Write, Edit, Grep, Glob, a language server's code intelligence, and shell commands that work on files and nothing else: they read, search, move, delete or edit in place (`cat`, `grep`, `mv`, `rm`, `sed`, `tee`, `find … -delete`) |
-| Shell | every other shell command |
+| Memory | Claude Code's memory folder or Antigravity's knowledge folder, plus whatever you name in the options |
+| Files | Read, Write, Edit, Grep, Glob (`read_file`, `write_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir` in Antigravity), a language server's code intelligence, and shell commands that work on files and nothing else: they read, search, move, delete or edit in place (`cat`, `grep`, `mv`, `rm`, `sed`, `tee`, `find … -delete`) |
+| Shell | every other shell command and background task control |
 | Network | web fetch and search, MCP servers, work kept on claude.ai (artifacts, projects, designs), and shell commands known to reach the network: `curl`, `gh`, `ssh`, `rsync`, `git push`, `npm install`, `docker pull` and the like, also inside `$(…)` |
 | Browser | browser tools |
-| Agents | subagents, workflows, schedules, and waiting on background work; their own calls start from this station |
+| Agents | subagents, workflows, schedules, Antigravity swarms, and waiting on background work; their own calls start from this station |
 | Skills | skills, tool search, and the skill, plugin and connector catalogue |
 | Hooks | settings hooks that refuse a call, ask for permission, add context or take a moment |
 
@@ -160,7 +170,7 @@ In the VS Code extension the pane is short, and the map drawn as wide as the pan
 
 ## Options
 
-The install offers them on a screen. Later, use `/config` in a terminal or `claude plugin configure`, then restart the session. They come in four groups below. Every one has a default, and the map works with none of them set.
+The install offers them on a screen. Later, use `/config` in a terminal or `claude plugin configure`, then restart the session. In Antigravity, write them as JSON in `~/.gemini/config/lot-map.json` (or `<appData>/sidecar_data/lot-map/lot-map/data/options.json`, plus optional `contextWindow`); changes take effect on the next poll. They come in four groups below. Every one has a default, and the map works with none of them set.
 
 ### How it looks
 
@@ -169,7 +179,7 @@ Each of these with a picture of its values: [How the options look](docs/options.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `language` | `en` | `en`, `ru`, `es`, `fr`, `de`, `it`, `pt` or `vi` |
-| `coreName` | `CLAUDE` | what the circle in the middle says, up to ten characters |
+| `coreName` | `CLAUDE` / `AGY` | what the circle in the middle says, up to ten characters |
 | `theme` | `auto` | the map's colours: `dark`, `light`, or `auto`, which is dark on a dark surface and light on a light one |
 | `background` | `solid` | the map's own background, or `transparent`, which lets the pane behind it show through. The rim around the labels keeps the background's colour, so on a surface of another shade it shows as a faint halo |
 | `paneBackground` | `theme` | what the pane itself is painted with: `theme`, Claude Code's own; `transparent`, which lets the terminal behind it show through, wallpaper and blur included; or a colour as `#rrggbb`, to match an opaque terminal. A surface that cannot do it keeps its own. See [In a terminal](#in-a-terminal) |
@@ -262,11 +272,13 @@ echo '{"theme":"dark","colors":"accent=#7fb4ff,active=#b8d6ff,text=#e6edf7"}' | 
 
 ## What it shows and what it keeps
 
-The mod makes no network requests, reads no files, runs no processes, calls no model and adds nothing to the conversation. Its rows live only for the session. The same on one page: [Privacy](PRIVACY.md).
+In Claude Code, the mod makes no network requests, reads no files, runs no processes, calls no model and adds nothing to the conversation. Its rows live only for the session. The same on one page: [Privacy](PRIVACY.md).
+
+In Antigravity, the Auxiliary Pane runs as a loopback (`127.0.0.1`) UI sidecar with a strict Content Security Policy and no external network requests. Because Antigravity plugins observe conversations out of process, the sidecar reads `<appData>/brain/<conversationId>/.system_generated/logs/transcript.jsonl` (plus spawned subagent transcripts and `swarm/members.json` under the same `brain/` directory, verified with `realpathSync`) and passes each step through the same `classify` rules. It writes no files, runs no hooks in the agent loop, calls no model and adds nothing to the conversation.
 
 Like any mod that follows tool calls, it is handed every call's whole input, including command lines and the text written to files. It takes names from that and nothing else; the code that does so is `classify` in `hooks/classify.ts`. A marketplace added from this repository follows its `main` branch, so an update brings whatever is there: read the diff before updating if that matters to you.
 
-By default it asks Claude Code for one thing: how full the context window is, after each model step. With `contextCost` on it also keeps, from the same answer, how many tokens that is, and puts a number on each row and station; it reads nothing more for it. With `contextWindow` set to `compaction` it also asks how the context divides up, at a session's first model step and again after a compaction or a change of model, and takes from the answer only the size of the auto-compact window. Between sessions it keeps one thing, the name of the model last used in each folder, so that it can show a change. Each is stored under the folder's full path, in Claude Code's own store for the plugin.
+By default it asks Claude Code for one thing: how full the context window is, after each model step (in Antigravity, token counts come from the planner steps in `transcript.jsonl`). With `contextCost` on it also keeps, from the same answer, how many tokens that is, and puts a number on each row and station; it reads nothing more for it. With `contextWindow` set to `compaction` it also asks how the context divides up, at a session's first model step and again after a compaction or a change of model, and takes from the answer only the size of the auto-compact window. Between Claude Code sessions it keeps one thing, the name of the model last used in each folder, so that it can show a change. Each is stored under the folder's full path, in Claude Code's own store for the plugin.
 
 What its hooks do. The mod listens to the session's start, prompts, turns, model steps, tool calls, skills, compaction, with `subagentNames` on a subagent's start, and to three events of settings hooks: `PreToolUse`, where it sees whether a hook refused the call, asked for permission or took a moment, and `UserPromptSubmit` and `SessionStart`, where it sees the context a hook added. Each of its hooks passes the event on as it came and returns what came back as it was: it changes no input, no result, no context and no permission decision, and makes none of its own. Its one command, `/lot-map`, opens the pane.
 
@@ -291,6 +303,7 @@ A fault on the map never reaches a tool call or a model turn.
 ```bash
 claude plugin test .
 claude plugin validate .
+node --test sidecars/lot-map/lot-map-agy.test.mjs
 ```
 
 Words live in `hooks/text.ts`; a new language is one more table there and one more value of `language` in `.claude-plugin/plugin.json`.
