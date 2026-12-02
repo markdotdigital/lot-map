@@ -4,12 +4,30 @@ import { register } from 'node:module'
 
 if (!globalThis.__lotMapTs) { register('./ts-loader.mjs', import.meta.url); globalThis.__lotMapTs = true }
 const map = await import('../../hooks/map.ts')
-export const { STATIONS, classify, clean, describeNow, drawMap, firstLine, foldRows, formatMs, memoryIds, routeOf, setupFrom, shortModel } = map
+const { charged, stepCosts } = await import('../../hooks/cost.ts')
+export const { LIST_ROWS, STATIONS, classify, clean, describeNow, drawMap, firstLine, foldRows, formatMs, formatTokens, memoryIds, routeOf, setupFrom, shortModel } = map
 
 const KEEP = 80
+const HELD = 40
 const CREW = 12
+const LONG_LABEL = 28
 export const LIVE_WINDOW_MS = 10 * 60 * 1000
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function keptEntries(entries) {
+  const from = entries.length - KEEP
+  if (from <= 0) return entries
+  let room = HELD
+  const held = new Set()
+  for (let i = from - 1; i >= 0 && room > 0; i--) {
+    const e = entries[i]
+    if (e?.status === 'run') {
+      held.add(e)
+      room--
+    }
+  }
+  return entries.filter((e, i) => i >= from || held.has(e))
+}
 
 const str = v => (typeof v === 'string' ? v : '')
 const parseIso = (iso, fallback) => { const ms = iso ? Date.parse(String(iso)) : NaN; return Number.isFinite(ms) ? ms : fallback }
@@ -58,15 +76,17 @@ function windowFor(model, configured) {
 }
 
 export function reduceTranscript(steps, setup, {
-  now = Date.now(), mtimeMs = now, agentId = undefined, fallbackModel = undefined, initialModel = undefined, contextWindow = undefined,
+  now = Date.now(), mtimeMs = now, agentId = undefined, agentLabel = undefined, fallbackModel = undefined, initialModel = undefined, contextWindow = undefined,
 } = {}) {
   const { t } = setup
   const isMain = agentId === undefined
   const from = isMain ? 'core' : 'agents'
   const isLive = mtimeMs > 0 && now - mtimeMs < LIVE_WINDOW_MS
+  const subLabel = !isMain && setup.subagentNames && agentLabel ? clean(agentLabel, 40) : t.subagent
 
-  const entries = []
+  let entries = []
   const counts = {}
+  let spent = {}
   let faults = {}
   let pushed = 0
   let model = fallbackModel
@@ -76,10 +96,18 @@ export function reduceTranscript(steps, setup, {
   let seenPlanner = false, seenAtStartHook = false, justStartedTurn = false, awaitingModel = false, parkedInSwarmWait = false
   const seenRecordIds = new Set()
   const spawned = new Map()
+  const costs = stepCosts(isMain && setup.contextCost)
 
   let clock = steps.length > 0 ? parseIso(steps[0]?.created_at, now) : now
   let seq = 0
   const nextId = tag => `${agentId ? `${agentId.slice(0, 8)}:` : ''}${tag}:${++seq}`
+
+  const applyCost = stepCost => {
+    if (!stepCost) return
+    const next = charged({ entries, counts, spent }, stepCost.calls, stepCost.before, stepCost.after)
+    entries = next.entries
+    spent = next.spent ?? spent
+  }
 
   const record = (entry, uncounted = false) => {
     const e = { ...entry, label: clean(entry.label), ...(agentId !== undefined ? { agentId } : {}) }
@@ -91,6 +119,7 @@ export function reduceTranscript(steps, setup, {
     if ((e.status === 'err' || e.status === 'block') && e.station !== 'you') {
       faults = { ...faults, [e.station]: (faults[e.station] ?? 0) + 1 }
     }
+    return e.id
   }
 
   for (let i = 0; i < steps.length; i++) {
@@ -105,6 +134,7 @@ export function reduceTranscript(steps, setup, {
       if (picked) model = picked.trim()
       const req = (USER_REQUEST_RE.exec(content)?.[1] ?? (step.source === 'USER_EXPLICIT' ? content : '')).trim()
       if (isMain && req !== '') {
+        costs.turnEnded()
         faults = {}
         record({ id: nextId('you'), station: 'you', label: t.newMessage, from: 'inbound', startedAt: stepAt, endedAt: stepAt, status: 'ok' })
         const slash = /^\/([a-z][a-z0-9_-]{1,24})(?:\s|$)/i.exec(req)?.[1]
@@ -136,6 +166,7 @@ export function reduceTranscript(steps, setup, {
     }
 
     if (type === 'CHECKPOINT') {
+      if (isMain) costs.compacted()
       const nextStep = steps[i + 1]
       const endedAt = nextStep === undefined ? undefined : Math.max(stepAt, parseIso(nextStep.created_at, stepAt))
       const status = nextStep === undefined && isLive ? 'run' : 'ok'
@@ -146,6 +177,7 @@ export function reduceTranscript(steps, setup, {
     }
 
     if (type === 'ERROR_MESSAGE') {
+      if (isMain) costs.turnEnded()
       const canceled = step.status === 'CANCELED' || /cancel|abort|interrupt/i.test(content)
       record(
         isMain && canceled
@@ -160,6 +192,7 @@ export function reduceTranscript(steps, setup, {
       seenPlanner = true
       justStartedTurn = parkedInSwarmWait = false
       plannerStep++
+      const answered = isMain ? costs.stepStarted() : []
 
       const stepModel = str(step.model) || str(step.model_name) || model || 'gemini'
       model = stepModel
@@ -169,9 +202,14 @@ export function reduceTranscript(steps, setup, {
       }
       lastUsedModel = stepModel
 
-      if (isMain && (step.input_tokens !== undefined || step.cache_read_tokens !== undefined)) {
-        const used = (Number(step.input_tokens) || 0) + (Number(step.cache_read_tokens) || 0) + (Number(step.output_tokens) || 0)
+      if (isMain && (step.input_tokens !== undefined || step.cache_read_tokens !== undefined || step.output_tokens !== undefined)) {
+        const promptTokens = (Number(step.input_tokens) || 0) + (Number(step.cache_read_tokens) || 0)
+        const used = promptTokens + (Number(step.output_tokens) || 0)
         if (used > 0) context = Math.max(0, Math.min(100, (used / windowFor(stepModel, contextWindow)) * 100))
+        const reading = promptTokens > 0 ? promptTokens : used > 0 ? used : undefined
+        applyCost(costs.stepEnded(answered, reading))
+      } else if (isMain) {
+        applyCost(costs.stepEnded(answered, undefined))
       }
 
       const results = []
@@ -183,13 +221,14 @@ export function reduceTranscript(steps, setup, {
 
       record({
         id: nextId('model'), station: 'model',
-        label: `${shortModel(stepModel)} · ${t.step(plannerStep)}${isMain ? '' : ` · ${t.subagent}`}`,
+        label: `${shortModel(stepModel)} · ${t.step(plannerStep)}${isMain ? '' : ` · ${subLabel}`}`,
         from, startedAt: stepAt, endedAt: modelEnd, status: step.status === 'ERROR' ? 'err' : 'ok',
       })
 
       if (calls.length === 0) {
         awaitingModel = false
         if (isMain) {
+          costs.turnEnded()
           const aborted = step.status === 'CANCELED' || step.status === 'ABORTED'
           record({ id: nextId('done'), station: 'you', label: aborted ? t.turnAborted : t.answerReady, from: 'core', startedAt: modelEnd, endedAt: modelEnd, status: aborted ? 'err' : 'ok', ...(aborted ? {} : { mark: 'done' }) })
         }
@@ -208,12 +247,14 @@ export function reduceTranscript(steps, setup, {
         if (!res || resStatus === 'RUNNING' || resStatus === 'PENDING') {
           allSettled = false
           const startedAt = res ? parseToolTimes(res.content, modelEnd).startedAt : modelEnd
+          const callId = nextId('tool')
           if (isNewestBatch && isLive) {
             if (toolName === 'swarm_wait') parkedInSwarmWait = true
-            record({ id: nextId('tool'), ...seen, from, startedAt, status: 'run' })
+            record({ id: callId, ...seen, from, startedAt, status: 'run' })
           } else {
-            record({ id: nextId('tool'), ...seen, from, startedAt, endedAt: startedAt, status: 'ok' })
+            record({ id: callId, ...seen, from, startedAt, endedAt: startedAt, status: 'ok' })
           }
+          if (isMain) costs.called(callId)
           continue
         }
 
@@ -225,7 +266,8 @@ export function reduceTranscript(steps, setup, {
         if (refused && isMain) {
           record({ id: nextId('hook'), station: 'hooks', label: (setup.hookReasons ? firstLine(body) : '') || t.stopped(toolName), from: 'core', startedAt, endedAt: startedAt, status: 'block' })
         }
-        record({ id: nextId('tool'), ...seen, from, startedAt, endedAt, status: refused ? 'block' : failed ? 'err' : 'ok' })
+        const callId = record({ id: nextId('tool'), ...seen, from, startedAt, endedAt, status: refused ? 'block' : failed ? 'err' : 'ok' })
+        if (isMain) costs.called(callId)
 
         if (toolName === 'invoke_subagent') {
           const child = SUBAGENT_ID_RE.exec(body)?.[1]
@@ -239,13 +281,13 @@ export function reduceTranscript(steps, setup, {
   if (awaitingModel && isLive && !parkedInSwarmWait) {
     record({
       id: nextId('thinking'), station: 'model',
-      label: `${shortModel(model || lastUsedModel || 'gemini')} · ${t.step(plannerStep + 1)}${isMain ? '' : ` · ${t.subagent}`}`,
+      label: `${shortModel(model || lastUsedModel || 'gemini')} · ${t.step(plannerStep + 1)}${isMain ? '' : ` · ${subLabel}`}`,
       from, startedAt: clock, status: 'run',
     })
   }
 
   return {
-    entries, counts, faults, pushed,
+    entries, counts, spent, faults, pushed,
     model: lastUsedModel || model,
     step: plannerStep > 0 ? plannerStep : undefined,
     context, switchedAt, spawned,
@@ -280,7 +322,7 @@ export function buildBoard({ mainId, readTranscript, swarmPeers = [], setup, now
     const item = queue.shift()
     const doc = readTranscript(item.id)
     if (doc.size < 0 && item.kind !== 'swarm') continue
-    const sub = reduceTranscript(parseSteps(doc.text), setup, { now, mtimeMs: item.killed ? 0 : doc.mtime, agentId: item.id, fallbackModel: item.model, contextWindow })
+    const sub = reduceTranscript(parseSteps(doc.text), setup, { now, mtimeMs: item.killed ? 0 : doc.mtime, agentId: item.id, agentLabel: item.label, fallbackModel: item.model, contextWindow })
 
     allEntries.push(...sub.entries)
     for (const [st, n] of Object.entries(sub.counts)) counts[st] = (counts[st] ?? 0) + n
@@ -310,7 +352,8 @@ export function buildBoard({ mainId, readTranscript, swarmPeers = [], setup, now
   allEntries.sort((a, b) => a.startedAt - b.startedAt)
   return {
     board: {
-      entries: allEntries.slice(-KEEP), counts,
+      entries: keptEntries(allEntries), counts,
+      ...(main.spent && Object.keys(main.spent).length > 0 ? { spent: main.spent } : {}),
       ...(main.model !== undefined ? { model: main.model } : {}),
       ...(main.step !== undefined ? { step: main.step } : {}),
       ...(pushed > 0 ? { pushed } : {}),
@@ -323,18 +366,39 @@ export function buildBoard({ mainId, readTranscript, swarmPeers = [], setup, now
   }
 }
 
-export function renderFeed(board, { t }) {
+export function renderFeed(board, setup) {
+  const { t } = setup
   const col = Math.max(8, ...Object.values(t.stations).map(n => n.length))
-  return foldRows(board.entries).map(({ entry: e, times, tookMs }) => {
+  const turnMs = new Map()
+  let askedAt
+  for (const x of board.entries) {
+    if (x.station === 'you' && x.from === 'inbound' && x.mark === undefined) askedAt = x.startedAt
+    if (x.mark === 'done' && askedAt !== undefined) {
+      turnMs.set(x.id, x.startedAt - askedAt)
+      askedAt = undefined
+    }
+  }
+  const maxRows = setup.logRows === 'fill' ? Math.max(LIST_ROWS, board.entries.length) : LIST_ROWS
+  return foldRows(board.entries, maxRows, setup.subagentNames).map(({ entry: e, times, tookMs, tokens, isShared, isHeld }) => {
     const sw = e.mark === 'switch'
+    const whole = turnMs.get(e.id)
+    const took = e.endedAt === undefined ? t.running : whole !== undefined && whole > 0 ? formatMs(whole, t) : tookMs > 0 ? formatMs(tookMs, t) : '—'
+    const isMoment = took === '—'
+    const cost = setup.contextCost && tokens !== undefined ? `${isShared ? '~' : ''}+${formatTokens(tokens)}` : ''
+    const tone = e.status === 'run' ? 'run' : sw ? 'accent' : e.status === 'ok' ? 'dim' : 'error'
     return {
       id: e.id,
       mark: sw ? '◆' : e.status === 'run' ? '●' : e.status === 'ok' ? '·' : '✕',
+      station: t.stations[e.station],
       paddedStation: t.stations[e.station].padEnd(col),
       label: e.label,
       extra: times > 1 ? `+${times - 1}` : '',
-      took: e.endedAt === undefined ? t.running : tookMs > 0 ? formatMs(tookMs, t) : '',
-      tone: sw || e.status === 'run' ? 'accent' : e.status === 'ok' ? 'dim' : 'error',
+      took,
+      cost,
+      isMoment,
+      isHeld: Boolean(isHeld),
+      expandable: e.label.length > LONG_LABEL,
+      tone,
     }
   })
 }

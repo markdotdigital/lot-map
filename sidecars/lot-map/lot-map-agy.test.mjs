@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { canonicalBrainFile, createMapService, createStandaloneServer } from './main.mjs'
-import { decodeArgs, drawMap, parseSteps, reduceTranscript, renderFeed, routeOf, setupFrom } from './transcript.mjs'
+import { buildBoard, decodeArgs, drawMap, keptEntries, parseSteps, reduceTranscript, renderFeed, routeOf, setupFrom } from './transcript.mjs'
 
 const MAIN_ID = '11111111-2222-3333-4444-555555555555'
 const SUB_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
@@ -176,4 +176,169 @@ test('parses a live Antigravity brain transcript cleanly when present on this ma
   assert.equal(renderFeed({ entries: [] }, setup).length, 0)
   assert.ok(drawMap({ entries: [], counts: {} }, Date.now(), setup).includes('>AGY<'))
   assert.ok(Array.isArray(parseSteps('')))
+})
+
+test('contextCost attributes step token growth, splits shared calls, and resets on compaction or turn end', () => {
+  const t0 = Date.parse(at(0))
+  const setup = setupFrom({ coreName: 'AGY', contextCost: true })
+  const steps = [
+    user(0, '<USER_REQUEST>\ninspect\n</USER_REQUEST>'),
+    planner(1, { input_tokens: 100_000, tool_calls: [{ name: 'read_file', args: { Path: '"/a/b/one.ts"' } }] }),
+    generic(1, 2, 'ok'),
+    planner(3, {
+      input_tokens: 125_000,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"/a/b/two.ts"' } },
+        { name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"Run tests"' } },
+      ],
+    }),
+    generic(3, 4, 'ok'),
+    generic(4, 5, 'ok'),
+    planner(6, {
+      input_tokens: 145_000,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"/a/b/a.ts"' } },
+        { name: 'run_command', args: { CommandLine: '"make"', toolSummary: '"Build"' } },
+        { name: 'grep_search', args: { Query: '"x"' } },
+        { name: 'search_web', args: { query: '"docs"' } },
+      ],
+    }),
+    generic(6, 7, 'ok'),
+    generic(6, 7, 'ok'),
+    generic(6, 7, 'ok'),
+    generic(6, 7, 'ok'),
+    planner(8, {
+      input_tokens: 165_000,
+      tool_calls: [
+        { name: 'read_file', args: { Path: '"/a/b/b.ts"' } },
+        { name: 'read_file', args: { Path: '"/a/b/c.ts"' } },
+        { name: 'read_file', args: { Path: '"/a/b/d.ts"' } },
+        { name: 'read_file', args: { Path: '"/a/b/e.ts"' } },
+      ],
+    }),
+    generic(8, 9, 'ok'),
+    generic(8, 9, 'ok'),
+    generic(8, 9, 'ok'),
+    generic(8, 9, 'ok'),
+    planner(10, { input_tokens: 185_000, tool_calls: [{ name: 'read_file', args: { Path: '"/a/b/pre-compact.ts"' } }] }),
+    generic(10, 11, 'ok'),
+    { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: at(12), content: 'compact' },
+    planner(13, { input_tokens: 50_000, tool_calls: [{ name: 'read_file', args: { Path: '"/a/b/post-compact.ts"' } }] }),
+    generic(13, 14, 'ok'),
+    planner(15, { input_tokens: 60_000, tool_calls: [{ name: 'read_file', args: { Path: '"/a/b/last-of-turn.ts"' } }] }),
+    generic(15, 16, 'ok'),
+    user(17, '<USER_REQUEST>\nnext turn\n</USER_REQUEST>'),
+    planner(18, { input_tokens: 90_000, content: 'done' }),
+  ]
+
+  const out = reduceTranscript(steps, setup, { now: t0 + 20_000, mtimeMs: t0 + 18_000 })
+  const byLabel = label => out.entries.find(e => e.label === label)
+
+  assert.equal(byLabel('b/one.ts')?.tokens, 25_000)
+  assert.equal(byLabel('b/one.ts')?.shared, undefined)
+  assert.equal(byLabel('b/two.ts')?.tokens, 10_000)
+  assert.equal(byLabel('b/two.ts')?.shared, true)
+  assert.equal(byLabel('Run tests')?.tokens, 10_000)
+  assert.equal(byLabel('Run tests')?.shared, true)
+
+  // 4 mixed calls -> no per-row figures and no station sum; 4 same-station calls -> no per-row figures, full station sum.
+  assert.equal(byLabel('b/a.ts')?.tokens, undefined)
+  assert.equal(byLabel('b/b.ts')?.tokens, undefined)
+  // Pre-compaction call and last-step-of-turn call get no figures; post-compaction call gets +10k.
+  assert.equal(byLabel('b/pre-compact.ts')?.tokens, undefined)
+  assert.equal(byLabel('b/post-compact.ts')?.tokens, 10_000)
+  assert.equal(byLabel('b/last-of-turn.ts')?.tokens, undefined)
+
+  // Station totals: files = 25k + 10k + 20k (4-call same-station) + 10k = 65k; shell = 10k.
+  assert.equal(out.spent.files, 65_000)
+  assert.equal(out.spent.shell, 10_000)
+
+  const board = { entries: out.entries, counts: out.counts, spent: out.spent }
+  const rows = renderFeed(board, setupFrom({ coreName: 'AGY', contextCost: true, logRows: 'fill' }))
+  assert.equal(rows.find(r => r.label === 'b/one.ts')?.cost, '+25k')
+  assert.equal(rows.find(r => r.label === 'Run tests')?.cost, '~+10k')
+  assert.match(drawMap(board, t0 + 20_000, setup), /· 65k/)
+})
+
+test('subagentNames labels worker model steps and keeps distinct subagents apart in renderFeed', () => {
+  const now = Date.parse(at(10))
+  const readTranscript = id => {
+    const steps = id === MAIN_ID
+      ? [
+          user(0, '<USER_REQUEST>\nwork\n</USER_REQUEST>'),
+          planner(1, {
+            tool_calls: [
+              { name: 'invoke_subagent', args: { Role: '"Codebase Researcher"', Prompt: '"a"' } },
+              { name: 'invoke_subagent', args: { Role: '"Security Reviewer"', Prompt: '"b"' } },
+            ],
+          }),
+          generic(1, 2, `{"conversationId":"${SUB_ID}"}`),
+          generic(1, 2, `{"conversationId":"${GRAND_ID}"}`),
+        ]
+      : id === SUB_ID
+        ? [planner(3, { tool_calls: [{ name: 'read_file', args: { Path: '"/repo/a.ts"' } }] }), generic(5, 6, 'ok'), planner(7, { content: 'done' })]
+        : [planner(4, { tool_calls: [{ name: 'read_file', args: { Path: '"/repo/b.ts"' } }] }), generic(6, 7, 'ok'), planner(8, { content: 'done' })]
+    return { text: steps.map(s => JSON.stringify(s)).join('\n'), mtime: now, size: 100 }
+  }
+
+  const namedSetup = setupFrom({ subagentNames: true })
+  const namedBoard = buildBoard({ mainId: MAIN_ID, readTranscript, setup: namedSetup, now }).board
+  assert.ok(namedBoard.entries.some(e => e.station === 'model' && e.label.includes('Codebase Researcher')))
+  assert.ok(namedBoard.entries.some(e => e.station === 'model' && e.label.includes('Security Reviewer')))
+  const namedRows = renderFeed(namedBoard, namedSetup)
+  assert.ok(namedRows.some(r => r.label === 'repo/a.ts'))
+  assert.ok(namedRows.some(r => r.label === 'repo/b.ts'))
+
+  const anonSetup = setupFrom({ subagentNames: false })
+  const anonBoard = buildBoard({ mainId: MAIN_ID, readTranscript, setup: anonSetup, now }).board
+  assert.equal(anonBoard.entries.some(e => e.station === 'model' && e.label.includes('Codebase Researcher')), false)
+  const anonRows = renderFeed(anonBoard, anonSetup)
+  // Consecutive repo/a.ts (t=5) and repo/b.ts (t=6) fold into one row when subagentNames is off.
+  assert.equal(anonRows.some(r => r.label === 'repo/b.ts' && r.extra === '+1'), true)
+})
+
+test('renderFeed and /api/map support turn duration, expandable rows, held running rows, logRows fill, and UI options', async () => {
+  // keptEntries retains running entries older than KEEP (80).
+  const manyEntries = Array.from({ length: 100 }, (_, i) => ({
+    id: `e${i}`, station: i % 2 === 0 ? 'files' : 'shell', label: i === 0 ? 'long running task still alive' : `call-${i}`,
+    from: 'core', startedAt: 1000 + i * 10, status: i === 0 ? 'run' : 'ok', ...(i === 0 ? {} : { endedAt: 1005 + i * 10 }),
+  }))
+  const kept = keptEntries(manyEntries)
+  assert.equal(kept.some(e => e.id === 'e0'), true)
+  assert.equal(kept.length, 81)
+
+  const defaultRows = renderFeed({ entries: manyEntries, counts: {} }, setupFrom({}))
+  assert.equal(defaultRows.length, 16)
+  assert.equal(defaultRows.at(-1)?.isHeld, true)
+  assert.equal(defaultRows.at(-1)?.expandable, true)
+  assert.equal(defaultRows.at(-1)?.tone, 'run')
+
+  const fillRows = renderFeed({ entries: manyEntries, counts: {} }, setupFrom({ logRows: 'fill' }))
+  assert.equal(fillRows.length, 100)
+
+  const root = mkdtempSync(join(tmpdir(), 'lot-map-ui-'))
+  const srv = createStandaloneServer({ appDataDirs: [root] }, { port: 0 })
+  const base = `http://127.0.0.1:${(await srv.listen()).port}`
+  try {
+    writeJsonl(root, MAIN_ID, [
+      user(0, '<USER_REQUEST>\ncheck parity\n</USER_REQUEST>'),
+      planner(1, { tool_calls: [{ name: 'read_file', args: { Path: '"/very/long/directory-name-over-twenty-eight/file.ts"' } }] }),
+      generic(1, 2, 'ok'),
+      planner(5, { content: 'All done.' }),
+    ])
+    const res1 = await (await fetch(`${base}/api/map?conversationId=${MAIN_ID}&textSize=body&paneBackground=transparent&background=transparent&motion=reduced&contextCost=true`)).json()
+    assert.deepEqual(res1.ui, { textSize: 'body', background: 'transparent', paneBackground: 'transparent', contextCost: true, motion: 'reduced' })
+    const doneRow = res1.rows.find(r => r.label === 'answer ready')
+    assert.equal(doneRow?.took, '5.0 s')
+    assert.equal(res1.rows.find(r => r.label === 'new message')?.isMoment, true)
+    assert.equal(res1.rows.find(r => r.label === 'new message')?.took, '—')
+    assert.equal(res1.rows.find(r => r.label.includes('directory-name-over-twenty-eight'))?.expandable, true)
+
+    const res2 = await (await fetch(`${base}/api/map?conversationId=${MAIN_ID}&textSize=caption&etag=${encodeURIComponent(res1.etag)}`)).json()
+    assert.equal(res2.unchanged, undefined)
+    assert.equal(res2.ui.textSize, 'caption')
+  } finally {
+    await srv.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

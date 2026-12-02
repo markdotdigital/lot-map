@@ -161,12 +161,10 @@ export function createMapService({ appDataDirs, optionsPath, defaultOptions = {}
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { disk = parsed; break }
       } catch {}
     }
+    const QUERY_KEYS = ['language', 'layout', 'theme', 'coreName', 'motion', 'background', 'paneBackground', 'textSize', 'logRows', 'contextCost', 'subagentNames']
+    const overrides = Object.fromEntries(QUERY_KEYS.filter(k => typeof query[k] === 'string').map(k => [k, query[k]]))
     return {
-      coreName: 'AGY', memoryServers: ['memory'], ...defaultOptions, ...disk,
-      ...(typeof query.language === 'string' ? { language: query.language } : {}),
-      ...(typeof query.layout === 'string' ? { layout: query.layout } : {}),
-      ...(typeof query.theme === 'string' ? { theme: query.theme } : {}),
-      ...(typeof query.coreName === 'string' ? { coreName: query.coreName } : {}),
+      coreName: 'AGY', memoryServers: ['memory'], ...defaultOptions, ...disk, ...overrides,
     }
   }
 
@@ -183,12 +181,19 @@ export function createMapService({ appDataDirs, optionsPath, defaultOptions = {}
     if (requested !== '' && !UUID_RE.test(requested)) return { error: 'invalid conversationId', status: 400 }
     const conv = requested || (UUID_RE.test(fallbackConv) ? fallbackConv : '') || pickLatestConversation() || ''
 
-    const styleKey = `${lang}|${effectiveTheme}|${setup.background}|${setup.motion}|${setup.layout}|${setup.core}|${JSON.stringify(setup.colors)}`
+    const ui = {
+      textSize: setup.textSize,
+      background: setup.background,
+      paneBackground: setup.paneBackground,
+      contextCost: setup.contextCost,
+      motion: setup.motion,
+    }
+    const styleKey = `${lang}|${effectiveTheme}|${setup.background}|${setup.paneBackground}|${setup.motion}|${setup.textSize}|${setup.logRows}|${setup.contextCost}|${setup.subagentNames}|${setup.layout}|${setup.core}|${JSON.stringify(setup.colors)}`
     const empty = (id, tag) => {
       const b = { entries: [], counts: {} }
       return {
         conversationId: id, language: lang, title: setup.t.title, current: describeNow(b, setup.t),
-        nothingYet: setup.t.nothingYet, svg: drawMap(b, now, drawSetup), rows: [], crew: [],
+        nothingYet: setup.t.nothingYet, svg: drawMap(b, now, drawSetup), rows: [], crew: [], ui,
         etag: `${tag}|${styleKey}`,
       }
     }
@@ -208,7 +213,7 @@ export function createMapService({ appDataDirs, optionsPath, defaultOptions = {}
 
     return {
       conversationId: conv, language: lang, title: setup.t.title, current: describeNow(board, setup.t),
-      nothingYet: setup.t.nothingYet, svg: drawMap(board, now, drawSetup), rows: renderFeed(board, setup), crew, etag,
+      nothingYet: setup.t.nothingYet, svg: drawMap(board, now, drawSetup), rows: renderFeed(board, setup), crew, ui, etag,
     }
   }
 

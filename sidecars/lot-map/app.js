@@ -9,7 +9,29 @@
   const parser = new DOMParser()
   let lastEtag = ''
   let currentScheme = ''
+  let openRowId = ''
+  let lastRows = []
+  let lastNothingYet = ''
   let timer = null
+
+  function applyUi(ui) {
+    if (!ui || typeof ui !== 'object') return
+    const root = document.documentElement
+    root.dataset.textSize = ui.textSize || 'footnote'
+    root.dataset.bg = ui.background || 'solid'
+    root.dataset.motion = ui.motion || 'full'
+    if (ui.paneBackground === 'transparent') {
+      root.dataset.paneBg = 'transparent'
+      root.style.removeProperty('--lm-pane-bg')
+    } else if (typeof ui.paneBackground === 'string' && /^#[0-9a-f]{6}$/i.test(ui.paneBackground)) {
+      root.dataset.paneBg = 'custom'
+      root.style.setProperty('--lm-pane-bg', ui.paneBackground)
+    } else {
+      delete root.dataset.paneBg
+      root.style.removeProperty('--lm-pane-bg')
+    }
+    feedEl.classList.toggle('has-cost', Boolean(ui.contextCost))
+  }
 
   function detectScheme() {
     if (document.documentElement.style.getPropertyValue('--background').trim()) {
@@ -75,24 +97,49 @@
   }
 
   function renderRows(rows, nothingYet) {
-    if (!Array.isArray(rows) || rows.length === 0) {
+    lastRows = Array.isArray(rows) ? rows : []
+    lastNothingYet = String(nothingYet || 'Nothing yet.')
+    if (lastRows.length === 0) {
       const li = document.createElement('li')
       li.className = 'empty'
-      li.textContent = String(nothingYet || 'Nothing yet.')
+      li.textContent = lastNothingYet
       feedEl.replaceChildren(li)
       return
     }
-    feedEl.replaceChildren(...rows.map(r => {
+    feedEl.replaceChildren(...lastRows.map(r => {
+      const isOpen = Boolean(r.expandable) && openRowId === r.id
       const li = document.createElement('li')
-      li.className = `row tone-${r.tone || 'dim'}`
-      li.append(document.createTextNode(`${r.mark} ${r.paddedStation} ${r.label}`))
-      for (const [cls, val] of [['row-extra', r.extra], ['row-took', r.took]]) {
-        if (!val) continue
-        const span = document.createElement('span')
-        span.className = cls
-        span.textContent = `  ${val}`
-        li.appendChild(span)
+      li.className = `row tone-${r.tone || 'dim'}${isOpen ? ' is-open' : ''}${r.isHeld ? ' is-held' : ''}`
+
+      const textSpan = document.createElement('span')
+      textSpan.className = 'row-text'
+      textSpan.append(document.createTextNode(`${r.mark} ${r.paddedStation} ${r.label}`))
+      if (r.extra) {
+        const extraSpan = document.createElement('span')
+        extraSpan.className = 'row-extra'
+        extraSpan.textContent = `  ${r.extra}`
+        textSpan.appendChild(extraSpan)
       }
+      li.appendChild(textSpan)
+
+      if (r.expandable) {
+        const toggle = document.createElement('button')
+        toggle.type = 'button'
+        toggle.className = 'row-toggle'
+        toggle.setAttribute('aria-expanded', String(isOpen))
+        toggle.setAttribute('aria-label', `${r.station || 'Row'}: ${String(r.label || '').slice(0, 48)}`)
+        toggle.textContent = isOpen ? '▾' : '▸'
+        toggle.addEventListener('click', () => {
+          openRowId = openRowId === r.id ? '' : r.id
+          renderRows(lastRows, lastNothingYet)
+        })
+        li.appendChild(toggle)
+      }
+
+      const metaSpan = document.createElement('span')
+      metaSpan.className = `row-meta${r.isMoment ? ' is-moment' : ''}`
+      metaSpan.textContent = r.cost ? `${r.took || ''} ${r.cost}`.trim() : String(r.took || '')
+      li.appendChild(metaSpan)
       return li
     }))
   }
@@ -103,7 +150,9 @@
       const conv = params.get('conversationId') || window.sidecar?.conversationId || ''
       if (conv) q.set('conversationId', conv)
       if (currentScheme) q.set('scheme', currentScheme)
-      for (const k of ['language', 'layout', 'theme', 'coreName']) if (params.get(k)) q.set(k, params.get(k))
+      for (const k of ['language', 'layout', 'theme', 'coreName', 'motion', 'background', 'paneBackground', 'textSize', 'logRows', 'contextCost', 'subagentNames']) {
+        if (params.get(k)) q.set(k, params.get(k))
+      }
       if (lastEtag) q.set('etag', lastEtag)
       const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window)
       const res = await fetcher(`/api/map?${q.toString()}`, { method: 'GET' })
@@ -112,6 +161,7 @@
         lastEtag = data.etag || ''
         if (data.language && document.documentElement.lang !== data.language) document.documentElement.lang = data.language
         if (data.title) { document.title = data.title; titleEl.textContent = data.title }
+        applyUi(data.ui)
         currentEl.textContent = String(data.current || '')
         renderSvg(data.svg, `${data.title || 'Work map'}. ${data.current || ''}`)
         renderCrew(data.crew)
