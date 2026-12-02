@@ -37,10 +37,10 @@ On a Team or Enterprise login the transcript may get notices like `lot-map: its 
 
 ### Antigravity
 
-Clone the `antigravity` branch into `~/.gemini/config/plugins/lot-map` (or `.agents/plugins/lot-map` in a workspace):
+Clone this repository into `~/.gemini/config/plugins/lot-map` (or `.agents/plugins/lot-map` in a workspace):
 
 ```bash
-git clone -b antigravity https://github.com/markdotdigital/lot-map ~/.gemini/config/plugins/lot-map
+git clone https://github.com/markdotdigital/lot-map ~/.gemini/config/plugins/lot-map
 ```
 
 Enable **Work map** in Customizations → Plugins if needed, then open **Work map** in the Auxiliary Pane beside the chat (or ask the agent to open `sidecar://lot-map/lot-map/`). Requires Node 22.18 or newer.
