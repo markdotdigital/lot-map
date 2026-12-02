@@ -52,12 +52,14 @@ export function clean(label: string, max = 120): string {
   return cut(text, max)
 }
 
-/** Claude Code's own memory folder counts for everyone; anything else is the person's to name. */
+/** Each engine's own memory folder counts for everyone; anything else is the person's to name. */
 const isMemoryPath = (path: string, setup: Setup): boolean => {
   const p = slashes(path)
-  return /\/\.claude\/projects\/[^/]+\/memory\//.test(p) || setup.memoryPaths.some(part => p.includes(slashes(part)))
+  return /\/\.claude\/projects\/[^/]+\/memory\/|\/\.gemini\/antigravity\/knowledge\//.test(p) || setup.memoryPaths.some(part => p.includes(slashes(part)))
 }
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+const rec = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {})
+const BROWSER_SERVERS = new Set(['Claude_Browser', 'claude-in-chrome', 'chrome-devtools-mcp', 'chrome-devtools', 'puppeteer', 'playwright', 'peekaboo'])
 
 /** Commands that work on files and nothing else: they read, search, move or edit them in place. echo, cd and the like say nothing either way:
  * so do the shell's own words that set a variable, an option or the folder. `source`, `.`, `eval`, `trap` and `alias` run code of their own and stay Shell's. */
@@ -923,6 +925,29 @@ function classifyShell(command: string, description: string, setup: Setup, power
   return { station: 'shell', label }
 }
 
+function classifyMcp(server: string, name: string, input: Record<string, unknown>, setup: Setup): Classified {
+  const words = name.replace(/_+/g, ' ')
+  if (setup.memoryServers.has(server)) {
+    // A number, or a short identifier: a longer string under `id` could be anything.
+    const id = typeof input.id === 'number' || (typeof input.id === 'string' && /^[\w-]{1,24}$/.test(input.id)) ? ` #${input.id}` : ''
+    return { station: 'memory', label: (setup.memoryLabels.get(name) ?? words) + id }
+  }
+  // What the person set wins over the mod's own routes below, which is why it comes before them. Memory was decided above.
+  const chosen = setup.serverStations.get(server)
+  if (chosen !== undefined) return { station: chosen, label: `${server}: ${words}` }
+  // A cloud session linked to the person's computer reaches the same browser under `remote-devices`.
+  const remote = server === 'remote-devices' ? /^Claude_Browser__(.+)$/.exec(name) : null
+  if (BROWSER_SERVERS.has(server) || remote !== null) {
+    const url = str(input.url) || str(input.Url)
+    const action = remote?.[1] ?? name
+    return { station: 'browser', label: url && /^[a-z]+:/i.test(url) ? hostOf(url) : action.replace(/_+/g, ' ') }
+  }
+  if (server === 'terminal') return { station: 'shell', label: words }
+  if (server === 'visualize' || server.startsWith('ccd_')) return { station: 'you', label: words }
+  if (server === 'plugin-authoring') return { station: 'skills', label: words }
+  return { station: 'web', label: server ? `${server}: ${words}` : words || 'mcp' }
+}
+
 export function classify(tool: string, input: Record<string, unknown>, setup: Setup): Classified {
   const { t } = setup
   switch (tool) {
@@ -933,21 +958,59 @@ export function classify(tool: string, input: Record<string, unknown>, setup: Se
       const path = str(input.file_path) || str(input.notebook_path)
       return { station: isMemoryPath(path, setup) ? 'memory' : 'files', label: lastTwo(path) || tool }
     }
+    case 'read_file':
+    case 'view_file':
+    case 'view_file_outline':
+    case 'view_code_item': {
+      const path = str(input.Path) || str(input.AbsolutePath) || str(input.File) || str(input.file_path)
+      const skill = (tool === 'read_file' || tool === 'view_file') ? /\/skills\/([^/]+)\/SKILL\.md$/i.exec(slashes(path))?.[1] : undefined
+      if (skill !== undefined) return { station: 'skills', label: skill }
+      return { station: isMemoryPath(path, setup) ? 'memory' : 'files', label: lastTwo(path) || tool }
+    }
+    case 'write_file':
+    case 'write_to_file':
+    case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content': {
+      const path = str(input.Path) || str(input.TargetFile) || str(input.AbsolutePath) || str(input.file_path)
+      if ((tool === 'write_file' || tool === 'write_to_file') && rec(input.ArtifactMetadata).UserFacing === true) {
+        return { station: 'you', label: lastTwo(path) || t.fileForYou }
+      }
+      return { station: isMemoryPath(path, setup) ? 'memory' : 'files', label: lastTwo(path) || tool }
+    }
     case 'Grep':
     case 'Glob':
     // Code intelligence from a language server.
     case 'LSP':
+    case 'grep_search':
+    case 'find_by_name':
+    case 'list_dir':
+    case 'code_search':
       return { station: 'files', label: tool }
     case 'Bash':
       return classifyShell(str(input.command), str(input.description), setup)
+    case 'run_command':
+      return classifyShell(str(input.command) || str(input.CommandLine), str(input.description) || str(input.toolSummary), setup)
+    case 'manage_task':
+    case 'command_status':
+    case 'send_command_input':
+      return { station: 'shell', label: str(input.Action) ? `task ${str(input.Action)}` : tool.replace(/_/g, ' ') }
     case 'PowerShell':
       return classifyShell(str(input.command), str(input.description), setup, true)
     case 'WebFetch':
-      return { station: 'web', label: hostOf(str(input.url)) }
+    case 'read_url_content':
+    case 'read_web_page':
+      return { station: 'web', label: hostOf(str(input.url) || str(input.Url)) }
     case 'WebSearch':
       return { station: 'web', label: t.webSearch }
+    case 'search_web': {
+      const domain = str(input.domain)
+      return { station: 'web', label: (domain ? hostOf(domain) : '') || t.webSearch }
+    }
     case 'Artifact':
       return { station: 'web', label: t.artifact }
+    case 'browser_subagent':
+      return { station: 'browser', label: str(input.TaskName) || str(input.RecordingName) || t.stations.browser.toLowerCase() }
     // Work kept on claude.ai: an artifact's comments and data, a Claude Project, a design, a shared guide, a published plugin.
     case 'ArtifactComments':
     case 'ArtifactData':
@@ -966,11 +1029,22 @@ export function classify(tool: string, input: Record<string, unknown>, setup: Se
     case 'ReadMcpResourceTool':
     case 'ReadMcpResourceDirTool':
       return { station: setup.memoryServers.has(str(input.server)) ? 'memory' : (setup.serverStations.get(str(input.server)) ?? 'web'), label: tool }
+    case 'list_resources':
+    case 'read_resource': {
+      const server = str(input.ServerName)
+      const label = server ? `${server}: ${tool.replace(/_/g, ' ')}` : tool.replace(/_/g, ' ')
+      return { station: setup.memoryServers.has(server) ? 'memory' : (setup.serverStations.get(server) ?? 'web'), label }
+    }
     case 'Agent':
-      return { station: 'agents', label: str(input.description) || t.subagent }
+    case 'invoke_subagent':
+    case 'define_subagent':
+      return { station: 'agents', label: str(input.description) || str(input.Role) || str(input.TypeName) || str(input.Name) || t.subagent }
+    case 'manage_subagents':
+      return { station: 'agents', label: str(input.Action) ? `subagents ${str(input.Action)}` : 'subagents' }
     case 'Monitor':
       return { station: 'shell', label: str(input.description) || tool }
     case 'Workflow':
+    case 'run_workflow':
       return { station: 'agents', label: t.workflow }
     case 'SendMessage':
     case 'TaskStop':
@@ -988,10 +1062,20 @@ export function classify(tool: string, input: Record<string, unknown>, setup: Se
     case 'Yield':
     case 'ReadNotifications':
       return { station: 'agents', label: tool }
+    case 'send_message':
+    case 'swarm_wait':
+    case 'read_board':
+    case 'post_message':
+      return { station: 'agents', label: tool.replace(/_/g, ' ') }
+    case 'swarm':
+      return { station: 'agents', label: str(input.name) ? `swarm: ${str(input.name)}` : str(input.action) ? `swarm ${str(input.action)}` : 'swarm' }
     case 'Skill':
       return { station: 'skills', label: str(input.skill) || t.skill }
     case 'ToolSearch':
       return { station: 'skills', label: t.loadingTools }
+    case 'search_marketplace':
+    case 'list_plugin_accounts':
+      return { station: 'skills', label: tool.replace(/_/g, ' ') }
     // The skill and plugin catalogue.
     case 'ListSkills':
     case 'SearchSkills':
@@ -1006,9 +1090,20 @@ export function classify(tool: string, input: Record<string, unknown>, setup: Se
     case 'WaitForMcpServers':
       return { station: 'skills', label: tool }
     case 'AskUserQuestion':
+    case 'ask_question':
       return { station: 'you', label: t.questionForYou }
     case 'SendUserFile':
       return { station: 'you', label: t.fileForYou }
+    case 'notify_user':
+      return { station: 'you', label: t.answerReady }
+    case 'update_focus':
+    case 'update_steps':
+    case 'exit_plan_mode':
+      return { station: 'you', label: tool.replace(/_/g, ' ') }
+    case 'schedule':
+      return { station: 'hooks', label: 'schedule' }
+    case 'call_mcp_tool':
+      return classifyMcp(str(input.ServerName), str(input.ToolName), rec(input.Arguments), setup)
     // What is shown to or asked of the person: the task list, the plan, a notification, review findings.
     // The name alone: a task's subject and description are content.
     case 'TaskCreate':
@@ -1034,34 +1129,22 @@ export function classify(tool: string, input: Record<string, unknown>, setup: Se
     case 'EndConversation':
       return { station: 'you', label: tool }
   }
-  const mcp = /^mcp__([^_].*?)__(.+)$/.exec(tool)
+  const mcp = /^mcp__([^_].*?)__(.+)$/.exec(tool) ?? /^mcp_([^_]+)_(.+)$/.exec(tool)
   if (mcp === null) return { station: 'shell', label: tool }
   const [, server = '', name = ''] = mcp
-  if (setup.memoryServers.has(server)) {
-    // A number, or a short identifier: a longer string under `id` could be anything.
-    const id = typeof input.id === 'number' || (typeof input.id === 'string' && /^[\w-]{1,24}$/.test(input.id)) ? ` #${input.id}` : ''
-    return { station: 'memory', label: (setup.memoryLabels.get(name) ?? name.replace(/_+/g, ' ')) + id }
-  }
-  // What the person set wins over the mod's own routes below, which is why it comes before them. Memory was decided above.
-  const chosen = setup.serverStations.get(server)
-  if (chosen !== undefined) return { station: chosen, label: `${server}: ${name.replace(/_+/g, ' ')}` }
-  // A cloud session linked to the person's computer reaches the same browser under `remote-devices`.
-  const remote = server === 'remote-devices' ? /^Claude_Browser__(.+)$/.exec(name) : null
-  if (server === 'Claude_Browser' || server === 'claude-in-chrome' || remote !== null) {
-    const url = str(input.url)
-    const action = remote?.[1] ?? name
-    return { station: 'browser', label: url && /^[a-z]+:/i.test(url) ? hostOf(url) : action.replace(/_+/g, ' ') }
-  }
-  if (server === 'terminal') return { station: 'shell', label: name.replace(/_+/g, ' ') }
-  if (server === 'visualize' || server.startsWith('ccd_')) return { station: 'you', label: name.replace(/_+/g, ' ') }
-  if (server === 'plugin-authoring') return { station: 'skills', label: name.replace(/_+/g, ' ') }
-  return { station: 'web', label: `${server}: ${name.replace(/_+/g, ' ')}` }
+  return classifyMcp(server, name, input, setup)
 }
 
-/** `claude-opus-5-5` reads as `opus 5.5`. */
+/** `claude-opus-5-5` reads as `opus 5.5`; `Gemini 4 Carbon (Medium)` reads as `4 carbon`. */
 export function shortModel(model: string): string {
   const m = /claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(model)
-  return m === null ? model : `${m[1]} ${m[2]}${m[3] !== undefined ? `.${m[3]}` : ''}`
+  if (m !== null) return `${m[1]} ${m[2]}${m[3] !== undefined ? `.${m[3]}` : ''}`
+  const trimmed = model.replace(/\s*\([^)]*\)\s*$/, '').trim()
+  const g = /^gemini[-\s]+(.+)$/i.exec(trimmed)?.[1]
+  if (g !== undefined) return g.replace(/-(?:preview|exp|latest).*$/i, '').replace(/-/g, ' ').toLowerCase()
+  const c = /^claude[-\s]+(.+)$/i.exec(trimmed)?.[1]
+  if (c !== undefined) return c.toLowerCase()
+  return trimmed || model
 }
 
 export function formatMs(ms: number, t: Strings): string {
